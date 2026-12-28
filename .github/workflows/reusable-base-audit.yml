@@ -1,0 +1,164 @@
+name: Kadvora Base PR Audit
+
+on:
+  workflow_call:
+    inputs:
+      public_hygiene:
+        type: boolean
+        default: false
+      test_command:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Gitleaks 8.30.1
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/gitleaks.toml" <<'EOF'
+          [extend]
+          useDefault = true
+
+          [[allowlists]]
+          description = "Empty env assignment bleeding onto next uppercase env var name"
+          regexTarget = "match"
+          regexes = ['''^[A-Z][A-Z0-9_]*=\r?\n[A-Z][A-Z0-9_]*=?$''']
+          EOF
+          curl --fail --silent --show-error --location \
+            --output "$RUNNER_TEMP/gitleaks.tar.gz" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          chmod +x "$RUNNER_TEMP/gitleaks"
+          "$RUNNER_TEMP/gitleaks" git --config "$RUNNER_TEMP/gitleaks.toml" \
+            --redact --no-banner --ignore-gitleaks-allow --gitleaks-ignore-path=/dev/null .
+
+      - name: Committed env and hygiene check
+        env:
+          PUBLIC_HYGIENE: ${{ inputs.public_hygiene }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          from ipaddress import ip_address, ip_network
+
+          PUBLIC_HYGIENE = os.environ.get("PUBLIC_HYGIENE", "false").lower() == "true"
+          ALLOWED_ENV = {".env.example", ".env.sample", ".env.template", ".env.dist"}
+          GENERIC_HOME_USERS = {
+              "app", "node", "user", "users", "runner", "nonroot", "ubuntu",
+              "developer", "dev", "example", "youruser", "username", "me", "root",
+          }
+
+          RESTRICTED_NETS = tuple(
+              ip_network(f"{'.'.join(map(str, octets))}/{prefix}")
+              for octets, prefix in (
+                  ((10, 0, 0, 0), 8),
+                  ((172, 16, 0, 0), 12),
+                  ((192, 168, 0, 0), 16),
+                  ((100, 64, 0, 0), 10),
+              )
+          )
+
+          IP_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
+          WINDOWS_HOME_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Z]:[\\/]+Users[\\/]+([^\\/\s'\"`,;)]+)")
+          UNIX_HOME_RE = re.compile(r"(?<![\w.-])/(?:Users|home)/([^/\s'\"`,;)]+)")
+          LOCAL_DOMAIN_RE = re.compile(
+              r"(?i)(?<![\w.-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:local|lan|internal|home\.arpa)(?![\w.-])"
+          )
+          PRIVATE_KEY_RE = re.compile("-" * 5 + "BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY" + "-" * 5)
+
+          findings = set()
+
+          def is_restricted_ip(candidate: str) -> bool:
+              try:
+                  addr = ip_address(candidate)
+              except ValueError:
+                  return False
+              return any(addr in net for net in RESTRICTED_NETS)
+
+          def scan_text(label: str, text: str) -> None:
+              for lineno, line in enumerate(text.splitlines(), start=1):
+                  if PRIVATE_KEY_RE.search(line):
+                      findings.add((label, lineno, "private-key-header"))
+                  if not PUBLIC_HYGIENE:
+                      continue
+                  for m in WINDOWS_HOME_RE.finditer(line):
+                      if m.group(1).lower() not in GENERIC_HOME_USERS:
+                          findings.add((label, lineno, "windows-local-user-path"))
+                  for m in UNIX_HOME_RE.finditer(line):
+                      if m.group(1).lower() not in GENERIC_HOME_USERS:
+                          findings.add((label, lineno, "unix-local-user-path"))
+                  if LOCAL_DOMAIN_RE.search(line):
+                      findings.add((label, lineno, "local-internal-domain"))
+                  for m in IP_RE.finditer(line):
+                      if is_restricted_ip(m.group(0)):
+                          findings.add((label, lineno, "private-or-cgnat-ip"))
+
+          raw_files = subprocess.check_output(["git", "ls-files", "-z"])
+          for rel in raw_files.decode("utf-8", errors="replace").split("\x00"):
+              if not rel:
+                  continue
+              p = pathlib.Path(rel)
+              name = p.name.lower()
+              if (name == ".env" or name.startswith(".env.")) and name not in ALLOWED_ENV:
+                  findings.add((rel, 0, "committed-env-file"))
+              if p.is_symlink() or not p.is_file():
+                  continue
+              try:
+                  data = p.read_bytes()
+              except OSError:
+                  continue
+              if b"\x00" in data[:8192]:
+                  continue
+              scan_text(rel, data.decode("utf-8", errors="replace"))
+
+          base_sha = os.environ.get("BASE_SHA", "").strip()
+          head_sha = os.environ.get("HEAD_SHA", "").strip()
+          sha_re = re.compile(r"^[0-9a-f]{40,64}$")
+          if sha_re.fullmatch(base_sha) and sha_re.fullmatch(head_sha):
+              try:
+                  diff_bytes = subprocess.check_output(
+                      ["git", "log", "-p", "--no-ext-diff", "--unified=0", f"{base_sha}..{head_sha}"],
+                      stderr=subprocess.DEVNULL,
+                  )
+              except subprocess.CalledProcessError:
+                  diff_bytes = b""
+              added_lines = []
+              for raw_line in diff_bytes.decode("utf-8", errors="replace").splitlines():
+                  if raw_line.startswith("+") and not raw_line.startswith("+++ "):
+                      added_lines.append(raw_line[1:])
+              if added_lines:
+                  scan_text("<pr-commit-history>", "\n".join(added_lines))
+
+          for loc, lineno, category in sorted(findings):
+              suffix = f":{lineno}" if lineno else ""
+              print(f"::error::{loc}{suffix} - {category}")
+          if findings:
+              raise SystemExit(1)
+          print(f"Hygiene check OK (public_hygiene={PUBLIC_HYGIENE}).")
+          PY
+
+  tests:
+    if: inputs.test_command != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: ${{ inputs.test_command }}

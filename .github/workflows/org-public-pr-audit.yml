@@ -1,0 +1,13 @@
+name: Org Public PR Audit
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    uses: kadvora/.github/.github/workflows/reusable-base-audit.yml@main
+    with:
+      public_hygiene: true
