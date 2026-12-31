@@ -9,13 +9,7 @@
 
 [kadvora.com](https://kadvora.com/en/) · [Repositories](https://github.com/orgs/kadvora/repositories)
 
-**Open source software by [Alberto Brunet Llinas](https://github.com/alberto-brunet-llinas).** Try both tools in your browser.
-
-## <img src="https://raw.githubusercontent.com/kadvora/.github/main/profile/assets/pm.png" alt="" width="26" height="26" align="absmiddle"> &nbsp;Kadvora Project Manager
-
-Run coding agents in parallel. Each task gets its own Git branch and working directory, so you can review one agent’s changes at a time before merging.
-
-[Explore the interactive office](https://kadvora.github.io/kadvora-project-manager/) · [Source code](https://github.com/kadvora/kadvora-project-manager)
+**Open source software by [Alberto Brunet Llinas](https://github.com/alberto-brunet-llinas).**
 
 ## <img src="https://raw.githubusercontent.com/kadvora/.github/main/profile/assets/locksonar.svg" alt="" width="26" height="26" align="absmiddle"> &nbsp;LockSonar
 
